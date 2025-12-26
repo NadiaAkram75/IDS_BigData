@@ -1,0 +1,188 @@
+version: '3.7'
+
+services:
+  # ----------------------------------------------------------------
+  # 1. Zookeeper (Required for Kafka)
+  # ----------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    hostname: zookeeper
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 2. Kafka Broker
+  # ----------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 3. HDFS NameNode
+  # ----------------------------------------------------------------
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    hostname: namenode
+    container_name: namenode
+    ports:
+      - "9870:9870"
+    volumes:
+      - namenode:/hadoop/dfs/name
+    environment:
+      - CLUSTER_NAME=ids-cluster
+    env_file:
+      - ./hadoop.env
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 4. HDFS DataNode
+  # ----------------------------------------------------------------
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    hostname: datanode
+    container_name: datanode
+    depends_on:
+      - namenode
+    volumes:
+      - datanode:/hadoop/dfs/data
+    environment:
+      - HDFS_REPLICATION=1
+    env_file:
+      - ./hadoop.env
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 5. Spark Master
+  # ----------------------------------------------------------------
+  spark-master:
+    image: bitnami/spark:3.4.1
+    hostname: spark-master
+    container_name: spark-master
+    ports:
+      - "8080:8080" # Spark Web UI
+      - "7077:7077" # Spark Master Port
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    volumes:
+      - ../spark-streaming:/app/spark-streaming
+      - ../ml/model:/app/ml/model
+    depends_on:
+      - namenode
+      - kafka
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 6. Spark Worker
+  # ----------------------------------------------------------------
+  spark-worker:
+    image: bitnami/spark:3.4.1
+    hostname: spark-worker
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    ports:
+      - "8081:8081"
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_CORES=1
+      - SPARK_WORKER_MEMORY=1g
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    volumes:
+      - ../spark-streaming:/app/spark-streaming
+      - ../ml/model:/app/ml/model
+    restart: always
+
+  # ----------------------------------------------------------------
+  # 7. Kafka Producer (Simulates network traffic)
+  # ----------------------------------------------------------------
+  kafka-producer:
+    build:
+      context: .
+      dockerfile: kafka.Dockerfile
+    hostname: kafka-producer
+    container_name: kafka-producer
+    volumes:
+      - ../kafka:/app/kafka
+      - ../data/NSL-KDD:/app/data/NSL-KDD
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:29092
+    command: ["/bin/bash", "-c", "sleep 10 && scala /app/kafka/producer.scala"]
+    restart: on-failure
+
+  # ----------------------------------------------------------------
+  # 8. Spark Streaming Application (The IDS core)
+  # ----------------------------------------------------------------
+  spark-app:
+    build:
+      context: .
+      dockerfile: spark.Dockerfile
+    hostname: spark-app
+    container_name: spark-app
+    volumes:
+      - ../spark-streaming:/app/spark-streaming
+      - ../ml/model:/app/ml/model
+    depends_on:
+      - spark-master
+      - namenode
+      - kafka-producer
+    environment:
+      - SPARK_MASTER=spark://spark-master:7077
+      - HADOOP_CONF_DIR=/etc/hadoop/conf
+      - KAFKA_BROKER=kafka:29092
+    command: ["/bin/bash", "-c", "sleep 20 && /app/spark-streaming/run-app.sh"]
+    restart: on-failure
+
+  # ----------------------------------------------------------------
+  # 9. Jupyter/ML Service (For offline model training)
+  # ----------------------------------------------------------------
+  jupyter-ml:
+    image: jupyter/pyspark-notebook:spark-3.4.1
+    hostname: jupyter-ml
+    container_name: jupyter-ml
+    ports:
+      - "8888:8888"
+    volumes:
+      - ../ml:/home/jovyan/ml
+      - ../data/NSL-KDD:/home/jovyan/data/NSL-KDD
+    environment:
+      - SPARK_MASTER=spark://spark-master:7077
+      - HADOOP_CONF_DIR=/etc/hadoop/conf
+      - JUPYTER_ENABLE_LAB=yes
+    depends_on:
+      - spark-master
+      - namenode
+    restart: always
+
+volumes:
+  namenode:
+  datanode:
